@@ -130,6 +130,8 @@ def _train_config(cfg: dict) -> dict:
         train["teacher"] = cfg["teacher"]
     if train.get("target_format") == "qa":  # the default; results from before the key match
         del train["target_format"]
+    if train.get("eval_checkpoint") == "best":  # likewise
+        del train["eval_checkpoint"]
     return train
 
 
@@ -155,6 +157,9 @@ def main() -> int:
     parser.add_argument("--teacher", default=None,
                         help="Override teacher: 'self' (the same quantized model) or a model id "
                              "with the same tokenizer, loaded in bf16 (e.g. Qwen/Qwen3-8B).")
+    parser.add_argument("--eval-checkpoint", choices=["best", "final"], default=None,
+                        help="Override train.eval_checkpoint: best = lowest held-out val loss "
+                             "(default), final = the cartridge after the last step.")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
@@ -173,6 +178,8 @@ def main() -> int:
         cfg["train"]["target_format"] = args.target_format
     if args.teacher:
         cfg["teacher"] = args.teacher
+    if args.eval_checkpoint:
+        cfg["train"]["eval_checkpoint"] = args.eval_checkpoint
     # Group size is always in the directory name, so changing the default never mixes sizes.
     quant_dir = args.quant if args.quant == "bf16" else f"{args.quant}_g{cfg['quant_group_size']}"
     tag = args.mode if args.mode != "cartridge" else (args.slot_tag or f"s{args.slots}")
@@ -336,12 +343,17 @@ def main() -> int:
             initialization_text=adapter.init_text(system_prompt),
             model=model, tokenizer=tokenizer, prompt_fn=adapter.query_ids,
         )
+        use_final = tr.get("eval_checkpoint", "best") == "final"
+        eval_key = "final_cartridge_path" if use_final else "cartridge_path"
         if not tr["keep_checkpoints"]:
-            for key in ("final_cartridge_path", "checkpoint_path"):
-                Path(summary[key]).unlink(missing_ok=True)
+            for key in ("cartridge_path", "final_cartridge_path", "checkpoint_path"):
+                if key != eval_key:
+                    Path(summary[key]).unlink(missing_ok=True)
         base["train"] = {k: summary[k] for k in (
             "best_loss", "best_step", "initial_loss", "final_loss", "train_loop_seconds",
-            "validation_history", "cartridge_path")}
+            "validation_history")}
+        base["train"]["cartridge_path"] = summary[eval_key]
+        base["train"]["eval_step"] = tr["steps"] if use_final else summary["best_step"]
         base["train_config"] = _train_config(cfg)
         t = base["train"]
         val = t["validation_history"]
@@ -349,7 +361,7 @@ def main() -> int:
               f"{t['best_loss']:.4f} (step {t['best_step']}/{tr['steps']}), "
               f"{t['train_loop_seconds']:.0f} s")
 
-        cart = TrainableKVCartridge.load(summary["cartridge_path"], device=args.device)
+        cart = TrainableKVCartridge.load(base["train"]["cartridge_path"], device=args.device)
         base["cache_visibility"] = cache_visibility(model, cart)
         vis = base["cache_visibility"]
         if vis["layers_seeing_all_slots"] < info["num_hidden_layers"]:
