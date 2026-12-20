@@ -219,3 +219,32 @@ def test_mcq_training_records_match_eval_format():
         letters.add(letter)
     assert len(letters) >= 4
     assert records == mcq_training_records(examples, seed=0)
+
+
+def _sweep_run_module():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "sweep_run.py"
+    spec = importlib.util.spec_from_file_location("sweep_run", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_bootstrap_eval_set_and_short_answer_score():
+    sr = _sweep_run_module()
+    examples = [{"question": f"q{i}", "expected_answer": f"a{i}"} for i in range(100)]
+    picked = sr.bootstrap_eval_set(examples, n=5, holdout=16)
+    assert [e["question"] for e in picked[:16]] == [f"q{i}" for i in range(16)]
+    assert all(e["split"] == "heldout" for e in picked[:16])
+    train = [e["question"] for e in picked[16:]]
+    assert train[0] == "q16" and train[-1] == "q99" and len(train) == 5
+    assert all(e["split"] == "train" for e in picked[16:])
+
+    hit = sr.score_short_answer("Multiple Myeloma.", "multiple myeloma")
+    assert hit["exact"] and hit["contains"] and hit["f1"] == 1.0
+    part = sr.score_short_answer("IgG kappa multiple myeloma", "multiple myeloma")
+    assert not part["exact"] and part["contains"] and 0 < part["f1"] < 1
+    miss = sr.score_short_answer("unknown", "Th4")
+    assert not miss["exact"] and not miss["contains"] and miss["f1"] == 0.0

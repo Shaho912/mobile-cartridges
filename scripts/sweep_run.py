@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import sys
 import time
 from pathlib import Path
@@ -98,6 +99,48 @@ def _eval(model, adapter, items, build_input, device, max_new_tokens):
     return records
 
 
+def _norm(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def bootstrap_eval_set(examples: list[dict], n: int, holdout: int) -> list[dict]:
+    """The held-out validation questions plus n training questions spread over the rest."""
+    held = [{**ex, "split": "heldout"} for ex in examples[:holdout]]
+    rest = examples[holdout:]
+    picks = sorted({round(i * (len(rest) - 1) / max(1, n - 1)) for i in range(min(n, len(rest)))})
+    return held + [{**rest[i], "split": "train"} for i in picks]
+
+
+def score_short_answer(answer: str, expected: str) -> dict:
+    pred, gold = _norm(answer), _norm(expected)
+    p, g = pred.split(), gold.split()
+    common = sum(min(p.count(w), g.count(w)) for w in set(g))
+    f1 = 0.0 if not common else 2 * common / (len(p) + len(g))
+    return {"exact": pred == gold, "contains": bool(gold) and gold in pred, "f1": f1}
+
+
+def _eval_bootstrap(model, adapter, examples, build_input, device, max_new_tokens) -> dict:
+    """Short-answer accuracy on bootstrap questions, prompted exactly as in training."""
+    records = []
+    for ex in examples:
+        user = f"{ex['question'].strip()}\n\n{BOOTSTRAP_ANSWER_PROMPT}"
+        input_ids, cache = build_input(user)
+        ids = greedy_generate(model, input_ids.to(device), cache, adapter.stop_ids, max_new_tokens)
+        answer = clean_answer(adapter.tokenizer.decode(ids, skip_special_tokens=True))
+        records.append({"question": ex["question"], "expected": ex["expected_answer"],
+                        "split": ex["split"], "answer": answer,
+                        **score_short_answer(answer, ex["expected_answer"])})
+    summary = {}
+    for split in ("train", "heldout"):
+        rs = [r for r in records if r["split"] == split]
+        if rs:
+            summary[split] = {"n": len(rs), **{k: sum(r[k] for r in rs) / len(rs)
+                                               for k in ("exact", "contains", "f1")}}
+            print(f"  [bootstrap {split}] n={len(rs)} exact {summary[split]['exact']:.2f} "
+                  f"contains {summary[split]['contains']:.2f} f1 {summary[split]['f1']:.2f}")
+    return {"summary": summary, "records": records}
+
+
 def _row(base: dict, kv: str, records: list[dict], weight_bytes: int, kv_bytes: float,
          budget_mb: float) -> dict:
     n = len(records)
@@ -160,6 +203,9 @@ def main() -> int:
     parser.add_argument("--eval-checkpoint", choices=["best", "final"], default=None,
                         help="Override train.eval_checkpoint: best = lowest held-out val loss "
                              "(default), final = the cartridge after the last step.")
+    parser.add_argument("--eval-bootstrap", type=int, default=0, metavar="N",
+                        help="Also score short answers on the held-out validation questions plus "
+                             "N training bootstrap questions (cartridge: bf16 KV only).")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
@@ -182,7 +228,7 @@ def main() -> int:
         cfg["train"]["eval_checkpoint"] = args.eval_checkpoint
     # Group size is always in the directory name, so changing the default never mixes sizes.
     quant_dir = args.quant if args.quant == "bf16" else f"{args.quant}_g{cfg['quant_group_size']}"
-    tag = args.mode if args.mode != "cartridge" else (args.slot_tag or f"s{args.slots}")
+    tag = args.slot_tag or (args.mode if args.mode != "cartridge" else f"s{args.slots}")
     out = run_dir(cfg, args.model, quant_dir, tag, args.patient)
     result_path = out / "result.json"
     if result_path.exists() and not args.force:
@@ -190,8 +236,9 @@ def main() -> int:
         status = previous.get("status")
         same_train = args.mode != "cartridge" or status != "ok" \
             or previous["rows"][0].get("train_config") == _train_config(cfg)
+        has_boot = not args.eval_bootstrap or status != "ok" or "bootstrap_eval" in previous
         if status in ("ok", "does_not_fit") and previous.get("eval_version") == EVAL_VERSION \
-                and same_train:
+                and same_train and has_boot:
             print(f"Already done ({status}): {result_path}")
             return 0
         print(f"Re-running stale result (status={status}, eval_version="
@@ -279,6 +326,18 @@ def main() -> int:
         if need > limit:
             return _fail_fit(result_path, base, "longest eval question", need, limit)
 
+    boot_set = None
+    if args.eval_bootstrap:
+        boot_file = bootstrap_path(cfg, args.patient)
+        if not boot_file.exists():
+            raise SystemExit(f"Missing {boot_file}. Run scripts/sweep_bootstrap.py first.")
+        # train_cartridge holds out its first 16 examples (validation_examples default).
+        holdout = 16 if cfg["train"].get("holdout_validation") else 0
+        boot_set = bootstrap_eval_set(
+            json.loads(boot_file.read_text(encoding="utf-8"))["examples"],
+            args.eval_bootstrap, holdout)
+    boot_result = None
+
     # ── Load the (fake-quantized) model used as teacher, student base, and evaluator ─────
     t_load = time.perf_counter()
     model, tokenizer, quant_report = load_model(
@@ -297,6 +356,11 @@ def main() -> int:
                         lambda it: (adapter.query_ids(None, it["prompt"]), None),
                         args.device, max_new)
         rows.append(_row(base, "none", records, weight_bytes, 0, budget_mb))
+        if boot_set:
+            print("\n── bootstrap questions, closed book ──")
+            boot_result = _eval_bootstrap(model, adapter, boot_set,
+                                          lambda u: (adapter.query_ids(None, u), None),
+                                          args.device, max_new)
 
     elif args.mode == "full_context":
         prompts = {it["id"]: p for it, p in zip(items, full_prompts, strict=True)}
@@ -307,6 +371,13 @@ def main() -> int:
         kv = mean_tokens * kv_bytes_per_slot(*shape, "bf16")
         base["full_context_tokens_mean"] = mean_tokens
         rows.append(_row(base, "bf16", records, weight_bytes, kv, budget_mb))
+        if boot_set:
+            print("\n── bootstrap questions, full record in context ──")
+            boot_result = _eval_bootstrap(
+                model, adapter, boot_set,
+                lambda u: (torch.tensor([adapter.chat_ids(
+                    [sys_msg, {"role": "user", "content": u}])]), None),
+                args.device, max_new)
 
     else:
         sup = supervision_path(cfg, args.model, args.quant, args.patient)
@@ -377,8 +448,18 @@ def main() -> int:
                             args.device, max_new)
             kv_bytes = args.slots * kv_bytes_per_slot(*shape, kv)
             rows.append(_row(base, kv, records, weight_bytes, kv_bytes, budget_mb))
+        if boot_set:
+            print(f"\n── bootstrap questions, {args.slots} slots, KV bf16 ──")
+            stored = with_kv_precision(cart, "bf16")
+            boot_result = _eval_bootstrap(
+                model, adapter, boot_set,
+                lambda u: (adapter.query_ids(None, u), stored.as_cache(model.config)),
+                args.device, max_new)
 
-    _write(result_path, {"status": "ok", "eval_version": EVAL_VERSION, "rows": rows})
+    payload = {"status": "ok", "eval_version": EVAL_VERSION, "rows": rows}
+    if boot_result is not None:
+        payload["bootstrap_eval"] = boot_result
+    _write(result_path, payload)
     for r in rows:
         print(f"\n[{tag} KV={r['kv_precision']}] {r['correct']}/{r['n_questions']} "
               f"(no option chosen: {r['no_choice']}, substring {r['correct_substring']})  "
