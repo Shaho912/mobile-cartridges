@@ -66,7 +66,7 @@ from cartridges.sweep.models import (  # noqa: E402
     greedy_generate,
     load_model,
 )
-from cartridges.train.cartridge import train_cartridge  # noqa: E402
+from cartridges.train.cartridge import select_holdout, train_cartridge  # noqa: E402
 
 
 def _write(path: Path, payload: dict) -> None:
@@ -103,10 +103,12 @@ def _norm(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
-def bootstrap_eval_set(examples: list[dict], n: int, holdout: int) -> list[dict]:
+def bootstrap_eval_set(examples: list[dict], n: int, holdout: int,
+                       sampling: str = "first") -> list[dict]:
     """The held-out validation questions plus n training questions spread over the rest."""
-    held = [{**ex, "split": "heldout"} for ex in examples[:holdout]]
-    rest = examples[holdout:]
+    idx = set(select_holdout(len(examples), holdout, sampling)) if holdout else set()
+    held = [{**ex, "split": "heldout"} for i, ex in enumerate(examples) if i in idx]
+    rest = [ex for i, ex in enumerate(examples) if i not in idx]
     picks = sorted({round(i * (len(rest) - 1) / max(1, n - 1)) for i in range(min(n, len(rest)))})
     return held + [{**rest[i], "split": "train"} for i in picks]
 
@@ -175,6 +177,10 @@ def _train_config(cfg: dict) -> dict:
         del train["target_format"]
     if train.get("eval_checkpoint") == "best":  # likewise
         del train["eval_checkpoint"]
+    if train.get("holdout_sampling") == "first":  # likewise
+        del train["holdout_sampling"]
+    if not train.get("anchor_weight"):  # likewise
+        train.pop("anchor_weight", None)
     return train
 
 
@@ -203,6 +209,13 @@ def main() -> int:
     parser.add_argument("--eval-checkpoint", choices=["best", "final"], default=None,
                         help="Override train.eval_checkpoint: best = lowest held-out val loss "
                              "(default), final = the cartridge after the last step.")
+    parser.add_argument("--holdout-sampling", choices=["first", "spread"], default=None,
+                        help="Override train.holdout_sampling: which 16 bootstrap questions are "
+                             "held out for validation (first = the old default, from the record "
+                             "start; spread = evenly over the set).")
+    parser.add_argument("--anchor-weight", type=float, default=None,
+                        help="Override train.anchor_weight: penalty on the cartridge's relative "
+                             "squared distance from its untrained (prefix) values.")
     parser.add_argument("--eval-bootstrap", type=int, default=0, metavar="N",
                         help="Also score short answers on the held-out validation questions plus "
                              "N training bootstrap questions (cartridge: bf16 KV only).")
@@ -226,6 +239,10 @@ def main() -> int:
         cfg["teacher"] = args.teacher
     if args.eval_checkpoint:
         cfg["train"]["eval_checkpoint"] = args.eval_checkpoint
+    if args.holdout_sampling:
+        cfg["train"]["holdout_sampling"] = args.holdout_sampling
+    if args.anchor_weight is not None:
+        cfg["train"]["anchor_weight"] = args.anchor_weight
     # Group size is always in the directory name, so changing the default never mixes sizes.
     quant_dir = args.quant if args.quant == "bf16" else f"{args.quant}_g{cfg['quant_group_size']}"
     tag = args.slot_tag or (args.mode if args.mode != "cartridge" else f"s{args.slots}")
@@ -335,7 +352,7 @@ def main() -> int:
         holdout = 16 if cfg["train"].get("holdout_validation") else 0
         boot_set = bootstrap_eval_set(
             json.loads(boot_file.read_text(encoding="utf-8"))["examples"],
-            args.eval_bootstrap, holdout)
+            args.eval_bootstrap, holdout, cfg["train"].get("holdout_sampling", "first"))
     boot_result = None
 
     # ── Load the (fake-quantized) model used as teacher, student base, and evaluator ─────
@@ -411,6 +428,8 @@ def main() -> int:
             learning_rate=tr["learning_rate"], steps=tr["steps"], seed=tr["seed"],
             validation_interval=tr["validation_interval"],
             holdout_validation=tr.get("holdout_validation", False),
+            holdout_sampling=tr.get("holdout_sampling", "first"),
+            anchor_weight=float(tr.get("anchor_weight", 0.0)),
             initialization_text=adapter.init_text(system_prompt),
             model=model, tokenizer=tokenizer, prompt_fn=adapter.query_ids,
         )

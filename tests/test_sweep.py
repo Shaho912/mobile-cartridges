@@ -248,3 +248,26 @@ def test_bootstrap_eval_set_and_short_answer_score():
     assert not part["exact"] and part["contains"] and 0 < part["f1"] < 1
     miss = sr.score_short_answer("unknown", "Th4")
     assert not miss["exact"] and not miss["contains"] and miss["f1"] == 0.0
+
+
+def test_select_holdout_and_anchor_drift():
+    from cartridges.train.cartridge import _relative_drift, select_holdout
+
+    assert select_holdout(100, 16, "first") == list(range(16))
+    spread = select_holdout(100, 16, "spread")
+    assert len(spread) == 16 and spread[0] == 0 and spread[-1] == 99
+    assert max(b - a for a, b in zip(spread, spread[1:])) <= 7
+    assert select_holdout(5, 16, "spread") == [0, 1, 2, 3, 4]
+    with pytest.raises(ValueError):
+        select_holdout(10, 3, "random")
+
+    p = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+    anchor = [p.detach().float().clone()]
+    sq = [anchor[0].pow(2).sum()]
+    assert float(_relative_drift([p], anchor, sq)) == 0.0
+    with torch.no_grad():
+        p.add_(1.0)  # every entry doubles: ||p - p0||^2 / ||p0||^2 = 1
+    drift = _relative_drift([p], anchor, sq)
+    assert abs(float(drift) - 1.0) < 1e-6
+    drift.backward()
+    assert (p.grad > 0).all()  # gradient descent pulls p back toward the anchor

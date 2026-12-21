@@ -268,6 +268,22 @@ def _load_checkpoint(
     return cartridge, checkpoint
 
 
+def select_holdout(num_examples: int, k: int, mode: str = "first") -> list[int]:
+    """Indices of the validation examples: the first k, or k spread evenly over the set."""
+    k = min(k, num_examples)
+    if mode == "first":
+        return list(range(k))
+    if mode == "spread":
+        return sorted({round(i * (num_examples - 1) / max(1, k - 1)) for i in range(k)})
+    raise ValueError(f"Unknown holdout sampling {mode!r}; use 'first' or 'spread'.")
+
+
+def _relative_drift(params, anchors, anchor_sq) -> torch.Tensor:
+    """Mean over tensors of ||p - p0||^2 / ||p0||^2 (float32, differentiable in p)."""
+    terms = [((p.float() - a) ** 2).sum() / s for p, a, s in zip(params, anchors, anchor_sq)]
+    return torch.stack(terms).mean()
+
+
 def train_cartridge(
     *,
     dataset_path: str | Path,
@@ -287,6 +303,8 @@ def train_cartridge(
     validation_examples: int = 16,
     validation_interval: int = 10,
     holdout_validation: bool = False,
+    holdout_sampling: str = "first",
+    anchor_weight: float = 0.0,
     kvzip_init: bool = False,
     kvzip_prefix_tokens: int = 256,
     kvzip_chunk_size: int = 1024,
@@ -320,10 +338,11 @@ def train_cartridge(
     examples = [example for example in examples if example.slice_id == slice_id]
     if not examples:
         raise ValueError(f"No examples found for slice_id={slice_id}.")
-    validation_subset = examples[: min(validation_examples, len(examples))]
+    held = set(select_holdout(len(examples), validation_examples, holdout_sampling))
+    validation_subset = [ex for i, ex in enumerate(examples) if i in held]
     if holdout_validation:
         # Train only on the rest, so validation loss (and best-checkpoint selection) sees overfitting.
-        examples = examples[len(validation_subset):]
+        examples = [ex for i, ex in enumerate(examples) if i not in held]
         if not examples:
             raise ValueError("holdout_validation leaves no training examples.")
 
@@ -366,6 +385,8 @@ def train_cartridge(
         "validation_examples": len(validation_subset),
         "validation_interval": validation_interval,
         "holdout_validation": holdout_validation,
+        "holdout_sampling": holdout_sampling,
+        "anchor_weight": anchor_weight,
     }
 
     if resume_from is not None:
@@ -429,6 +450,12 @@ def train_cartridge(
         start_step = 0
         loss_history: list[float] = []
 
+    # Anchor: the cartridge as it starts this run. The penalty (and the logged drift) is the
+    # mean over trainable K/V tensors of the squared distance from it, relative to its norm.
+    anchor_params = [*cartridge.trainable_keys, *cartridge.trainable_values]
+    anchors = [p.detach().float().clone() for p in anchor_params]
+    anchor_sq = [a.pow(2).sum().clamp_min(1e-12) for a in anchors]
+
     optimizer.zero_grad(set_to_none=True)
     best_loss = float("inf")
     best_train_loss = float("inf")
@@ -481,6 +508,8 @@ def train_cartridge(
         )
         loss_value = float(loss.item())
         loss_history.append(loss_value)
+        if anchor_weight > 0:
+            loss = loss + anchor_weight * _relative_drift(anchor_params, anchors, anchor_sq)
         # Gradients flow only into ``cartridge.parameters()``. The parent model weights were
         # frozen above, so backprop updates the trainable K/V slots rather than the LLM itself.
         (loss / gradient_accumulation_steps).backward()
@@ -529,11 +558,14 @@ def train_cartridge(
                     device=device,
                     prompt_fn=prompt_fn,
                 )
+                with torch.no_grad():
+                    drift = float(_relative_drift(anchor_params, anchors, anchor_sq))
                 validation_history.append(
                     {
                         "step": completed_step,
                         "validation_loss": validation_loss,
                         "recent_train_loss": loss_value,
+                        "drift": drift,
                     }
                 )
                 if validation_loss < best_loss:
