@@ -271,3 +271,19 @@ def test_select_holdout_and_anchor_drift():
     assert abs(float(drift) - 1.0) < 1e-6
     drift.backward()
     assert (p.grad > 0).all()  # gradient descent pulls p back toward the anchor
+
+
+def test_cartridge_rejects_unequal_layers_and_left_pad():
+    from cartridges.core.cartridge import _left_pad
+
+    k_short = torch.randn(1, 1, 3, 4)
+    k_full = torch.randn(1, 1, 5, 4)
+    with pytest.raises(ValueError, match="same number of slots"):
+        TrainableKVCartridge(keys=[k_short, k_full], values=[k_short, k_full])
+
+    padded = _left_pad(k_short, 5)
+    assert padded.shape == (1, 1, 5, 4)
+    assert torch.equal(padded[..., 2:, :], k_short) and not padded[..., :2, :].any()
+    assert _left_pad(k_full, 5) is k_full
+    cart = TrainableKVCartridge(keys=[padded, k_full], values=[padded, k_full])
+    assert cart.num_tokens == 5
