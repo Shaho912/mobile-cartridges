@@ -33,6 +33,11 @@ def main() -> int:
     parser.add_argument("--config", default="configs/size_sweep.yaml")
     parser.add_argument("--models", nargs="*", default=None, help="Restrict to these model ids.")
     parser.add_argument("--concurrency", type=int, default=8)
+    parser.add_argument("--untrained-only", action="store_true",
+                        help="Cartridges are the prefix KV only (0 steps, tag suffix _prefix); "
+                             "no teacher pass and no trained cartridge runs.")
+    parser.add_argument("--name", default="manifest",
+                        help="Manifest file stem under <output_root>/jobs/.")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -62,9 +67,16 @@ def main() -> int:
                 for mode in spec["modes"]:
                     jobs.append({**common, "mode": mode})
                 for slots in spec["slots"]:
-                    jobs.append({**common, "mode": "cartridge", "slots": slots,
-                                 "slot_tag": f"s{slots}", "kv_eval": kv_eval})
-                    if cfg["train"].get("init_baseline"):
+                    if slots > doc_tokens[p]:
+                        continue  # prefix init cannot use more slots than the record has
+                    if not args.untrained_only:
+                        jobs.append({**common, "mode": "cartridge", "slots": slots,
+                                     "slot_tag": f"s{slots}", "kv_eval": kv_eval})
+                    if args.untrained_only:
+                        jobs.append({**common, "mode": "cartridge", "slots": slots,
+                                     "slot_tag": f"s{slots}_prefix", "kv_eval": kv_eval,
+                                     "train_steps": 0})
+                    elif cfg["train"].get("init_baseline"):
                         jobs.append({**common, "mode": "cartridge", "slots": slots,
                                      "slot_tag": f"s{slots}_init", "kv_eval": kv_eval,
                                      "train_steps": 1})
@@ -79,8 +91,9 @@ def main() -> int:
                                            f"no max-slot run ({kv} KV)")
                         continue
                     jobs.append({**common, "mode": "cartridge", "slots": m["slots"],
-                                 "slot_tag": f"max_{kv}kv", "kv_eval": kv_eval,
-                                 "max_binding": m["binding"]})
+                                 "slot_tag": f"max_{kv}kv" + ("_prefix" if args.untrained_only else ""),
+                                 "kv_eval": kv_eval, "max_binding": m["binding"],
+                                 **({"train_steps": 0} if args.untrained_only else {})})
 
     jobs_dir = cfg["output_root"] / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -91,14 +104,14 @@ def main() -> int:
                  "--patient", str(j["patient"])]
         if j["group_size"]:
             parts += ["--quant-group-size", str(j["group_size"])]
-        if j.get("train_steps"):
+        if j.get("train_steps") is not None:
             parts += ["--train-steps", str(j["train_steps"])]
         if j["mode"] == "cartridge":
             parts += ["--slots", str(j["slots"]), "--slot-tag", j["slot_tag"],
                       "--kv-eval", *j["kv_eval"]]
         lines.append(" ".join(parts))
-    (jobs_dir / "manifest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (jobs_dir / "manifest.json").write_text(json.dumps(jobs, indent=2), encoding="utf-8")
+    (jobs_dir / f"{args.name}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (jobs_dir / f"{args.name}.json").write_text(json.dumps(jobs, indent=2), encoding="utf-8")
 
     for note in skipped:
         print(f"note: {note}")
@@ -107,7 +120,7 @@ def main() -> int:
             g = f" g{j['group_size']}" if j["group_size"] else ""
             print(f"max slots: {j['model']} {j['quant']}{g} {j['slot_tag']} p{j['patient']:02d} -> "
                   f"{j['slots']} ({j['max_binding']})")
-    print(f"\n{len(jobs)} jobs -> {jobs_dir / 'manifest.txt'}")
+    print(f"\n{len(jobs)} jobs -> {jobs_dir / f'{args.name}.txt'}")
     print(f"sbatch --array=0-{len(jobs) - 1}%{args.concurrency} slurm/size_sweep_array.sbatch")
     return 0
 

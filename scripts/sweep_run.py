@@ -39,7 +39,7 @@ from cartridges.benchmarks.text_benchmark import (  # noqa: E402
     build_training_dataset,
     context_system_prompt,
 )
-from cartridges.core import TrainableKVCartridge  # noqa: E402
+from cartridges.core import TrainableKVCartridge, initialize_from_prefix_text  # noqa: E402
 from cartridges.sweep.budget import MB  # noqa: E402
 from cartridges.sweep.config import (  # noqa: E402
     bootstrap_path,
@@ -198,7 +198,9 @@ def main() -> int:
     parser.add_argument("--quant-group-size", type=int, default=None,
                         help="Override quant_group_size (quantized runs go to <quant>_g<N>/).")
     parser.add_argument("--train-steps", type=int, default=None,
-                        help="Override train.steps (1 = prefix-initialized cartridge, untrained).")
+                        help="Override train.steps. 0 = untrained: the cartridge is the prefix "
+                             "KV itself, no teacher pass and no optimizer step (1 = the older "
+                             "one-step _init baseline).")
     parser.add_argument("--lr", type=float, default=None, help="Override train.learning_rate.")
     parser.add_argument("--target-format", choices=["qa", "mcq"], default=None,
                         help="Override train.target_format: qa = short answer, mcq = bootstrap "
@@ -229,7 +231,7 @@ def main() -> int:
     cfg = load_config(args.config)
     if args.quant_group_size:
         cfg["quant_group_size"] = args.quant_group_size
-    if args.train_steps:
+    if args.train_steps is not None:
         cfg["train"]["steps"] = args.train_steps
     if args.lr:
         cfg["train"]["learning_rate"] = args.lr
@@ -396,7 +398,17 @@ def main() -> int:
                     [sys_msg, {"role": "user", "content": u}])]), None),
                 args.device, max_new)
 
-    else:
+    elif cfg["train"]["steps"] == 0:
+        # Untrained: the cartridge is exactly the KV of the first `slots` prefix tokens.
+        # No teacher pass, no optimizer step.
+        cart = initialize_from_prefix_text(
+            model=model, tokenizer=tokenizer, text=adapter.init_text(system_prompt),
+            num_tokens=args.slots, num_frozen_tokens=cfg["train"]["num_frozen_tokens"],
+        ).to(args.device)
+        base["train"] = {"steps": 0, "untrained": True}
+        base["train_config"] = _train_config(cfg)
+
+    if args.mode == "cartridge" and cfg["train"]["steps"] > 0:
         sup = supervision_path(cfg, args.model, args.quant, args.patient)
         if not sup.exists():
             sup.parent.mkdir(parents=True, exist_ok=True)
@@ -452,6 +464,8 @@ def main() -> int:
               f"{t['train_loop_seconds']:.0f} s")
 
         cart = TrainableKVCartridge.load(base["train"]["cartridge_path"], device=args.device)
+
+    if args.mode == "cartridge":
         base["cache_visibility"] = cache_visibility(model, cart)
         vis = base["cache_visibility"]
         if vis["layers_seeing_all_slots"] < info["num_hidden_layers"]:

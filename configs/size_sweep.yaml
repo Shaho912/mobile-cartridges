@@ -61,7 +61,7 @@ models:
   - id: Qwen/Qwen3-0.6B
     quants: [bf16, int8, int4]
     modes: [closed_book, full_context]
-    slots: [128, 256, 512, 1024]
+    slots: [128, 256, 512, 1024, 2048]   # 2048 fits only with int4 weights + int8 KV (452.8 MB)
     max_slots_kv: [bf16, int8]
     kv_eval: [bf16, int8]
     extra_group_sizes: {int4: [128]}
