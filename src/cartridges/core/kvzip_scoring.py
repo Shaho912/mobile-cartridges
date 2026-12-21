@@ -111,6 +111,12 @@ class KVzipScorer:
     # ------------------------------------------------------------------
 
     def _prefill(self, input_ids: torch.Tensor) -> DynamicCache:
+        config = getattr(self.model.config, "text_config", self.model.config)
+        if "sliding_attention" in (getattr(config, "layer_types", None) or []):
+            raise NotImplementedError(
+                "KVzip+ scoring assumes every layer caches the full context; sliding-window "
+                "models (e.g. Gemma 3) keep only their window in local layers."
+            )
         outputs = self.model(
             input_ids=input_ids.to(self.model.device),
             use_cache=True,

@@ -39,7 +39,12 @@ from cartridges.benchmarks.text_benchmark import (  # noqa: E402
     build_training_dataset,
     context_system_prompt,
 )
-from cartridges.core import TrainableKVCartridge, initialize_from_prefix_text  # noqa: E402
+from cartridges.core import (  # noqa: E402
+    TrainableKVCartridge,
+    initialize_from_kvzip_scores,
+    initialize_from_prefix_text,
+)
+from cartridges.core.kvzip_scoring import KVzipScorer  # noqa: E402
 from cartridges.sweep.budget import MB  # noqa: E402
 from cartridges.sweep.config import (  # noqa: E402
     bootstrap_path,
@@ -181,6 +186,11 @@ def _train_config(cfg: dict) -> dict:
         del train["holdout_sampling"]
     if not train.get("anchor_weight"):  # likewise
         train.pop("anchor_weight", None)
+    if train.get("init", "prefix") == "prefix":  # likewise
+        train.pop("init", None)
+        train.pop("kvzip_prefix_tokens", None)
+    else:
+        train.setdefault("kvzip_prefix_tokens", 256)
     return train
 
 
@@ -218,6 +228,12 @@ def main() -> int:
     parser.add_argument("--anchor-weight", type=float, default=None,
                         help="Override train.anchor_weight: penalty on the cartridge's relative "
                              "squared distance from its untrained (prefix) values.")
+    parser.add_argument("--init", choices=["prefix", "kvzip"], default=None,
+                        help="Override train.init for untrained (0-step) cartridges: prefix = the "
+                             "first N record tokens; kvzip = the first --kvzip-prefix-tokens plus "
+                             "the KVzip+-highest-scoring tokens from the rest of the record.")
+    parser.add_argument("--kvzip-prefix-tokens", type=int, default=None,
+                        help="Override train.kvzip_prefix_tokens (default 256).")
     parser.add_argument("--eval-bootstrap", type=int, default=0, metavar="N",
                         help="Also score short answers on the held-out validation questions plus "
                              "N training bootstrap questions (cartridge: bf16 KV only).")
@@ -245,6 +261,12 @@ def main() -> int:
         cfg["train"]["holdout_sampling"] = args.holdout_sampling
     if args.anchor_weight is not None:
         cfg["train"]["anchor_weight"] = args.anchor_weight
+    if args.init:
+        cfg["train"]["init"] = args.init
+    if args.kvzip_prefix_tokens is not None:
+        cfg["train"]["kvzip_prefix_tokens"] = args.kvzip_prefix_tokens
+    if cfg["train"].get("init", "prefix") == "kvzip" and cfg["train"]["steps"] != 0:
+        parser.error("--init kvzip is only supported for untrained cartridges (--train-steps 0)")
     # Group size is always in the directory name, so changing the default never mixes sizes.
     quant_dir = args.quant if args.quant == "bf16" else f"{args.quant}_g{cfg['quant_group_size']}"
     tag = args.slot_tag or (args.mode if args.mode != "cartridge" else f"s{args.slots}")
@@ -301,36 +323,37 @@ def main() -> int:
 
     answer_records = None
     if args.mode == "cartridge":
-        boot_file = bootstrap_path(cfg, args.patient)
-        if not boot_file.exists():
-            raise SystemExit(f"Missing {boot_file}. Run scripts/sweep_bootstrap.py first.")
-        boot = json.loads(boot_file.read_text(encoding="utf-8"))
-        if cfg["train"].get("target_format", "qa") == "mcq":
-            answer_records = mcq_training_records(boot["examples"], seed=cfg["train"]["seed"])
-        else:
-            answer_records = [
-                {"question": ex["question"].strip(),
-                 "user_message": f"{ex['question'].strip()}\n\n{BOOTSTRAP_ANSWER_PROMPT}",
-                 "assistant_text": ex["expected_answer"].strip(),
-                 "expected_answer": ex["expected_answer"].strip()}
-                for ex in boot["examples"]
-            ]
-        longest_user = max(answer_records, key=lambda r: len(r["user_message"]))["user_message"]
-        longest_target = max(
-            len(tokenizer.encode(r["assistant_text"], add_special_tokens=False)) + 1
-            for r in answer_records
-        )
-        need = len(adapter.chat_ids([sys_msg, {"role": "user", "content": longest_user}])) \
-            + longest_target
-        if cfg["teacher"] != "self":
-            limit_teacher = attention_info(cfg["teacher"])["max_position_embeddings"]
-            if AutoTokenizer.from_pretrained(cfg["teacher"]).get_vocab() != tokenizer.get_vocab():
-                raise SystemExit(f"Teacher {cfg['teacher']} tokenizer differs from {args.model}.")
-        else:
-            limit_teacher = limit
-        if need > min(limit, limit_teacher):
-            return _fail_fit(result_path, base, "teacher prompt (full record + bootstrap question)",
-                             need, min(limit, limit_teacher))
+        if cfg["train"]["steps"] > 0:  # bootstrap + teacher fit only matter when training
+            boot_file = bootstrap_path(cfg, args.patient)
+            if not boot_file.exists():
+                raise SystemExit(f"Missing {boot_file}. Run scripts/sweep_bootstrap.py first.")
+            boot = json.loads(boot_file.read_text(encoding="utf-8"))
+            if cfg["train"].get("target_format", "qa") == "mcq":
+                answer_records = mcq_training_records(boot["examples"], seed=cfg["train"]["seed"])
+            else:
+                answer_records = [
+                    {"question": ex["question"].strip(),
+                     "user_message": f"{ex['question'].strip()}\n\n{BOOTSTRAP_ANSWER_PROMPT}",
+                     "assistant_text": ex["expected_answer"].strip(),
+                     "expected_answer": ex["expected_answer"].strip()}
+                    for ex in boot["examples"]
+                ]
+            longest_user = max(answer_records, key=lambda r: len(r["user_message"]))["user_message"]
+            longest_target = max(
+                len(tokenizer.encode(r["assistant_text"], add_special_tokens=False)) + 1
+                for r in answer_records
+            )
+            need = len(adapter.chat_ids([sys_msg, {"role": "user", "content": longest_user}])) \
+                + longest_target
+            if cfg["teacher"] != "self":
+                limit_teacher = attention_info(cfg["teacher"])["max_position_embeddings"]
+                if AutoTokenizer.from_pretrained(cfg["teacher"]).get_vocab() != tokenizer.get_vocab():
+                    raise SystemExit(f"Teacher {cfg['teacher']} tokenizer differs from {args.model}.")
+            else:
+                limit_teacher = limit
+            if need > min(limit, limit_teacher):
+                return _fail_fit(result_path, base, "teacher prompt (full record + bootstrap question)",
+                                 need, min(limit, limit_teacher))
         doc_tokens = adapter.num_text_tokens(adapter.init_text(system_prompt))
         base["doc_tokens"] = doc_tokens
         if args.slots > doc_tokens:
@@ -399,13 +422,28 @@ def main() -> int:
                 args.device, max_new)
 
     elif cfg["train"]["steps"] == 0:
-        # Untrained: the cartridge is exactly the KV of the first `slots` prefix tokens.
-        # No teacher pass, no optimizer step.
-        cart = initialize_from_prefix_text(
-            model=model, tokenizer=tokenizer, text=adapter.init_text(system_prompt),
-            num_tokens=args.slots, num_frozen_tokens=cfg["train"]["num_frozen_tokens"],
-        ).to(args.device)
-        base["train"] = {"steps": 0, "untrained": True}
+        # Untrained: no teacher pass, no optimizer step. prefix = the KV of the first `slots`
+        # record tokens; kvzip = KVzip+-selected tokens from the whole record, re-read in order.
+        init = cfg["train"].get("init", "prefix")
+        t_init = time.perf_counter()
+        if init == "kvzip":
+            # KVzip+ needs attention weights, which only eager attention returns.
+            model.set_attn_implementation("eager")
+            scorer = KVzipScorer(model=model, tokenizer=tokenizer, chunk_size=1024)
+            cart = initialize_from_kvzip_scores(
+                scorer=scorer, model=model, tokenizer=tokenizer,
+                text=adapter.init_text(system_prompt), num_tokens=args.slots,
+                num_frozen_tokens=cfg["train"]["num_frozen_tokens"],
+                prefix_tokens=cfg["train"].get("kvzip_prefix_tokens", 256),
+            ).to(args.device)
+            model.set_attn_implementation("sdpa")
+        else:
+            cart = initialize_from_prefix_text(
+                model=model, tokenizer=tokenizer, text=adapter.init_text(system_prompt),
+                num_tokens=args.slots, num_frozen_tokens=cfg["train"]["num_frozen_tokens"],
+            ).to(args.device)
+        base["train"] = {"steps": 0, "untrained": True, "init": init,
+                         "init_seconds": time.perf_counter() - t_init}
         base["train_config"] = _train_config(cfg)
 
     if args.mode == "cartridge" and cfg["train"]["steps"] > 0:

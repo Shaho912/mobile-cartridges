@@ -512,8 +512,9 @@ def initialize_from_kvzip_scores(
     # 0..num_tokens-1, preserving RoPE correctness (see RoPE note in
     # initialize_from_prefix_text).
     selected_ids = input_ids[..., all_indices.to(model.device)]
+    length = selected_ids.shape[-1]
     new_outputs = model(input_ids=selected_ids, use_cache=True)
     past_key_values = _normalize_past_key_values(new_outputs.past_key_values)
-    keys = [layer[0].detach().to(model.dtype) for layer in past_key_values]
-    values = [layer[1].detach().to(model.dtype) for layer in past_key_values]
+    keys = [_left_pad(layer[0].detach().to(model.dtype), length) for layer in past_key_values]
+    values = [_left_pad(layer[1].detach().to(model.dtype), length) for layer in past_key_values]
     return TrainableKVCartridge(keys=keys, values=values, num_frozen_tokens=num_frozen_tokens)
