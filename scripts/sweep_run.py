@@ -466,6 +466,8 @@ def main() -> int:
         cart = TrainableKVCartridge.load(base["train"]["cartridge_path"], device=args.device)
 
     if args.mode == "cartridge":
+        if cart.num_tokens != args.slots:
+            raise RuntimeError(f"Cartridge holds {cart.num_tokens} slots, {args.slots} requested.")
         base["cache_visibility"] = cache_visibility(model, cart)
         vis = base["cache_visibility"]
         if vis["layers_seeing_all_slots"] < info["num_hidden_layers"]:

@@ -63,6 +63,13 @@ class TrainableKVCartridge(nn.Module):
         if len(keys) != len(values):
             raise ValueError("keys and values must have the same number of layers.")
 
+        lengths = {tensor.shape[-2] for tensor in [*keys, *values]}
+        if len(lengths) != 1:
+            raise ValueError(
+                f"All layers must hold the same number of slots, got lengths {sorted(lengths)}. "
+                "Sliding-window layers must be padded to the full length (see "
+                "initialize_from_prefix_text)."
+            )
         self.num_layers = len(keys)
         self.num_tokens = keys[0].shape[-2]
         self.num_frozen_tokens = num_frozen_tokens
@@ -389,11 +396,25 @@ def initialize_from_prefix_text(
     """
     encoded = tokenizer(text, return_tensors="pt", add_special_tokens=False)
     input_ids = encoded["input_ids"][..., :num_tokens].to(model.device)
+    length = input_ids.shape[-1]
     outputs = model(input_ids=input_ids, use_cache=True)
     past_key_values = _normalize_past_key_values(outputs.past_key_values)
-    keys = [layer[0].detach().to(model.dtype) for layer in past_key_values]
-    values = [layer[1].detach().to(model.dtype) for layer in past_key_values]
+    # Sliding-window layers (e.g. Gemma 3 local layers) return only their last window of
+    # positions. Left-pad them to the full length: the padded positions are outside the
+    # window for every later token, so the cache drops them and they are never attended,
+    # while the cache still counts `length` positions and later queries get the right RoPE.
+    keys = [_left_pad(layer[0].detach().to(model.dtype), length) for layer in past_key_values]
+    values = [_left_pad(layer[1].detach().to(model.dtype), length) for layer in past_key_values]
     return TrainableKVCartridge(keys=keys, values=values, num_frozen_tokens=num_frozen_tokens)
+
+
+def _left_pad(tensor: torch.Tensor, length: int) -> torch.Tensor:
+    """Zero-pad the sequence axis (-2) on the left up to ``length`` positions."""
+    missing = length - tensor.shape[-2]
+    if missing <= 0:
+        return tensor
+    pad = tensor.new_zeros(*tensor.shape[:-2], missing, tensor.shape[-1])
+    return torch.cat([pad, tensor], dim=-2)
 
 
 @torch.no_grad()
