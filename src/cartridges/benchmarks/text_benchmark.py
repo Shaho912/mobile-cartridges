@@ -286,6 +286,24 @@ def context_system_prompt(corpus_text: str) -> str:
     )
 
 
+_CONTEXT_CLOSE = (
+    "\n</context>\n\n"
+    "Follow the requested answer format exactly. Do not emit <think> tags or chain-of-thought."
+)
+
+# Endings for a prefix cartridge whose record was cut off: they close the <context> block the
+# way context_system_prompt does, after a note that the rest of the record is missing.
+PREFIX_SUFFIXES: dict[str, str | None] = {
+    "none": None,
+    "truncated": "\n\n[The rest of the record is omitted here.]" + _CONTEXT_CLOSE,
+    "truncated_hint": (
+        "\n\n[The rest of the record is omitted here.]" + _CONTEXT_CLOSE
+        + " The context above is only the beginning of the record and may not contain the "
+        "answer; if it does not, choose the most likely option."
+    ),
+}
+
+
 def _clean_assistant_text(text: str) -> str:
     """Remove reasoning tags and normalize whitespace in teacher/model output."""
     cleaned = re.sub(r"<think>.*?</think>", " ", text, flags=re.DOTALL)

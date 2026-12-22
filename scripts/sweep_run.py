@@ -36,6 +36,7 @@ from transformers import AutoTokenizer  # noqa: E402
 
 from cartridges.benchmarks.text_benchmark import (  # noqa: E402
     BOOTSTRAP_ANSWER_PROMPT,
+    PREFIX_SUFFIXES,
     build_training_dataset,
     context_system_prompt,
 )
@@ -186,6 +187,8 @@ def _train_config(cfg: dict) -> dict:
         del train["holdout_sampling"]
     if not train.get("anchor_weight"):  # likewise
         train.pop("anchor_weight", None)
+    if train.get("prefix_suffix", "none") == "none":  # likewise
+        train.pop("prefix_suffix", None)
     if train.get("init", "prefix") == "prefix":  # likewise
         train.pop("init", None)
         train.pop("kvzip_prefix_tokens", None)
@@ -234,6 +237,10 @@ def main() -> int:
                              "the KVzip+-highest-scoring tokens from the rest of the record.")
     parser.add_argument("--kvzip-prefix-tokens", type=int, default=None,
                         help="Override train.kvzip_prefix_tokens (default 256).")
+    parser.add_argument("--prefix-suffix", choices=sorted(PREFIX_SUFFIXES), default=None,
+                        help="Override train.prefix_suffix for untrained prefix cartridges: end "
+                             "the cut-off record with a note that the rest is omitted, inside the "
+                             "same slot count (none = the plain cut).")
     parser.add_argument("--eval-bootstrap", type=int, default=0, metavar="N",
                         help="Also score short answers on the held-out validation questions plus "
                              "N training bootstrap questions (cartridge: bf16 KV only).")
@@ -265,8 +272,13 @@ def main() -> int:
         cfg["train"]["init"] = args.init
     if args.kvzip_prefix_tokens is not None:
         cfg["train"]["kvzip_prefix_tokens"] = args.kvzip_prefix_tokens
+    if args.prefix_suffix:
+        cfg["train"]["prefix_suffix"] = args.prefix_suffix
     if cfg["train"].get("init", "prefix") == "kvzip" and cfg["train"]["steps"] != 0:
         parser.error("--init kvzip is only supported for untrained cartridges (--train-steps 0)")
+    if cfg["train"].get("prefix_suffix", "none") != "none" and (
+            cfg["train"]["steps"] != 0 or cfg["train"].get("init", "prefix") != "prefix"):
+        parser.error("--prefix-suffix is only supported for untrained prefix cartridges")
     # Group size is always in the directory name, so changing the default never mixes sizes.
     quant_dir = args.quant if args.quant == "bf16" else f"{args.quant}_g{cfg['quant_group_size']}"
     tag = args.slot_tag or (args.mode if args.mode != "cartridge" else f"s{args.slots}")
@@ -438,11 +450,14 @@ def main() -> int:
             ).to(args.device)
             model.set_attn_implementation("sdpa")
         else:
+            suffix = PREFIX_SUFFIXES[cfg["train"].get("prefix_suffix", "none")]
             cart = initialize_from_prefix_text(
                 model=model, tokenizer=tokenizer, text=adapter.init_text(system_prompt),
                 num_tokens=args.slots, num_frozen_tokens=cfg["train"]["num_frozen_tokens"],
+                suffix_text=suffix,
             ).to(args.device)
         base["train"] = {"steps": 0, "untrained": True, "init": init,
+                         "prefix_suffix": cfg["train"].get("prefix_suffix", "none"),
                          "init_seconds": time.perf_counter() - t_init}
         base["train_config"] = _train_config(cfg)
 

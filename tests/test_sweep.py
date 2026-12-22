@@ -287,3 +287,22 @@ def test_cartridge_rejects_unequal_layers_and_left_pad():
     assert _left_pad(k_full, 5) is k_full
     cart = TrainableKVCartridge(keys=[padded, k_full], values=[padded, k_full])
     assert cart.num_tokens == 5
+
+
+def test_prefix_token_ids_suffix_fills_same_slots():
+    from cartridges.core.cartridge import prefix_token_ids
+
+    class CharTok:  # one token per character
+        def __call__(self, text, return_tensors=None, add_special_tokens=False):
+            return {"input_ids": torch.tensor([[ord(c) for c in text]])}
+
+    tok = CharTok()
+    text = "abcdefghijklmnopqrstuvwxyz"
+    plain = prefix_token_ids(tok, text, 10)
+    assert plain.tolist() == [[ord(c) for c in "abcdefghij"]]
+    cut = prefix_token_ids(tok, text, 10, suffix_text="[..]")
+    assert cut.tolist() == [[ord(c) for c in "abcdef[..]"]]
+    # Record fits: nothing was cut, so no truncation note.
+    assert prefix_token_ids(tok, "abc", 10, suffix_text="[..]").tolist() == [[97, 98, 99]]
+    with pytest.raises(ValueError, match="no record tokens"):
+        prefix_token_ids(tok, text, 4, suffix_text="[..]")

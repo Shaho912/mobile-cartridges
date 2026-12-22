@@ -38,9 +38,27 @@ def main() -> int:
                              "no teacher pass and no trained cartridge runs.")
     parser.add_argument("--name", default="manifest",
                         help="Manifest file stem under <output_root>/jobs/.")
+    parser.add_argument("--patients", type=int, nargs="+", default=None,
+                        help="Override the config's patient list.")
+    parser.add_argument("--quant-variants", nargs="+", default=None, metavar="QUANT[:GROUP]",
+                        help="Keep only these (e.g. int4:64 bf16).")
+    parser.add_argument("--slots", type=int, nargs="+", default=None,
+                        help="Override every model's fixed slot list (max-slot runs unchanged).")
+    parser.add_argument("--prefix-suffixes", nargs="+", default=[], choices=["truncated",
+                        "truncated_hint"],
+                        help="With --untrained-only: also run each prefix cartridge with each "
+                             "suffix (tag ..._prefix_<suffix>).")
     args = parser.parse_args()
+    if args.prefix_suffixes and not args.untrained_only:
+        parser.error("--prefix-suffixes needs --untrained-only")
 
     cfg = load_config(args.config)
+    if args.patients:
+        cfg["patients"] = args.patients
+    keep = None
+    if args.quant_variants:
+        keep = {(v.split(":")[0], int(v.split(":")[1]) if ":" in v else None)
+                for v in args.quant_variants}
     bench = load_benchmark(cfg["benchmark_json"])
     texts = {p: patient_text(patient_record(bench, p)) for p in cfg["patients"]}
     gs = cfg["quant_group_size"]
@@ -60,22 +78,28 @@ def main() -> int:
         extra = spec.get("extra_group_sizes") or {}
         variants = [(q, gs) for q in spec["quants"]]
         variants += [(q, g) for q, sizes in extra.items() for g in sizes if g != gs]
+        if keep is not None:
+            variants = [(q, g) for q, g in variants
+                        if (q, None if q == "bf16" else g) in keep or (q, None) in keep]
+        slot_list = args.slots or spec["slots"]
+        suffix_jobs = [""] + [f"_{s}" for s in args.prefix_suffixes]
         for quant, group in variants:
             for p in cfg["patients"]:
                 common = {"model": model_id, "quant": quant, "patient": p,
                           "group_size": None if quant == "bf16" else group}
                 for mode in spec["modes"]:
                     jobs.append({**common, "mode": mode})
-                for slots in spec["slots"]:
+                for slots in slot_list:
                     if slots > doc_tokens[p]:
                         continue  # prefix init cannot use more slots than the record has
                     if not args.untrained_only:
                         jobs.append({**common, "mode": "cartridge", "slots": slots,
                                      "slot_tag": f"s{slots}", "kv_eval": kv_eval})
                     if args.untrained_only:
-                        jobs.append({**common, "mode": "cartridge", "slots": slots,
-                                     "slot_tag": f"s{slots}_prefix", "kv_eval": kv_eval,
-                                     "train_steps": 0})
+                        for sfx in suffix_jobs:
+                            jobs.append({**common, "mode": "cartridge", "slots": slots,
+                                         "slot_tag": f"s{slots}_prefix{sfx}", "kv_eval": kv_eval,
+                                         "train_steps": 0, "prefix_suffix": sfx[1:] or None})
                     elif cfg["train"].get("init_baseline"):
                         jobs.append({**common, "mode": "cartridge", "slots": slots,
                                      "slot_tag": f"s{slots}_init", "kv_eval": kv_eval,
@@ -90,10 +114,16 @@ def main() -> int:
                                            f"{m['weight_bytes'] / 1e6:.0f} MB >= budget, "
                                            f"no max-slot run ({kv} KV)")
                         continue
-                    jobs.append({**common, "mode": "cartridge", "slots": m["slots"],
-                                 "slot_tag": f"max_{kv}kv" + ("_prefix" if args.untrained_only else ""),
-                                 "kv_eval": kv_eval, "max_binding": m["binding"],
-                                 **({"train_steps": 0} if args.untrained_only else {})})
+                    if not args.untrained_only:
+                        jobs.append({**common, "mode": "cartridge", "slots": m["slots"],
+                                     "slot_tag": f"max_{kv}kv", "kv_eval": kv_eval,
+                                     "max_binding": m["binding"]})
+                        continue
+                    for sfx in suffix_jobs:
+                        jobs.append({**common, "mode": "cartridge", "slots": m["slots"],
+                                     "slot_tag": f"max_{kv}kv_prefix{sfx}", "kv_eval": kv_eval,
+                                     "max_binding": m["binding"], "train_steps": 0,
+                                     "prefix_suffix": sfx[1:] or None})
 
     jobs_dir = cfg["output_root"] / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -106,6 +136,8 @@ def main() -> int:
             parts += ["--quant-group-size", str(j["group_size"])]
         if j.get("train_steps") is not None:
             parts += ["--train-steps", str(j["train_steps"])]
+        if j.get("prefix_suffix"):
+            parts += ["--prefix-suffix", j["prefix_suffix"]]
         if j["mode"] == "cartridge":
             parts += ["--slots", str(j["slots"]), "--slot-tag", j["slot_tag"],
                       "--kv-eval", *j["kv_eval"]]

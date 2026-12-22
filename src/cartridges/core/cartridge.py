@@ -381,8 +381,14 @@ def initialize_from_prefix_text(
     text: str,
     num_tokens: int,
     num_frozen_tokens: int = 1,
+    suffix_text: str | None = None,
 ) -> TrainableKVCartridge:
     """Run a one-shot prefix forward on ``text`` and capture KV as the starting cartridge.
+
+    ``suffix_text`` (optional) is appended after the cut, inside the same ``num_tokens``
+    slots: the cartridge holds the first ``num_tokens - len(suffix)`` tokens of ``text``
+    followed by the suffix tokens (e.g. a note that the record was truncated). When ``text``
+    already fits in ``num_tokens`` nothing was cut and the suffix is not added.
 
     In the benchmark trainer, ``text`` is typically ``TrainingExample.system_prompt``
     (context + instructions), not the user question; distillation then teaches the
@@ -394,8 +400,8 @@ def initialize_from_prefix_text(
     512/1024-slot cartridge can come to represent information from later parts of a much
     longer chunk.
     """
-    encoded = tokenizer(text, return_tensors="pt", add_special_tokens=False)
-    input_ids = encoded["input_ids"][..., :num_tokens].to(model.device)
+    input_ids = prefix_token_ids(tokenizer, text, num_tokens, num_frozen_tokens, suffix_text)
+    input_ids = input_ids.to(model.device)
     length = input_ids.shape[-1]
     outputs = model(input_ids=input_ids, use_cache=True)
     past_key_values = _normalize_past_key_values(outputs.past_key_values)
@@ -406,6 +412,22 @@ def initialize_from_prefix_text(
     keys = [_left_pad(layer[0].detach().to(model.dtype), length) for layer in past_key_values]
     values = [_left_pad(layer[1].detach().to(model.dtype), length) for layer in past_key_values]
     return TrainableKVCartridge(keys=keys, values=values, num_frozen_tokens=num_frozen_tokens)
+
+
+def prefix_token_ids(
+    tokenizer, text: str, num_tokens: int, num_frozen_tokens: int = 1,
+    suffix_text: str | None = None,
+) -> torch.Tensor:
+    """Token ids (1, <= num_tokens) for a prefix cartridge, with an optional suffix after the cut."""
+    ids = tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"]
+    if not suffix_text or ids.shape[-1] <= num_tokens:
+        return ids[..., :num_tokens]
+    suffix = tokenizer(suffix_text, return_tensors="pt", add_special_tokens=False)["input_ids"]
+    keep = num_tokens - suffix.shape[-1]
+    if keep <= num_frozen_tokens:
+        raise ValueError(f"Suffix of {suffix.shape[-1]} tokens leaves no record tokens in "
+                         f"{num_tokens} slots.")
+    return torch.cat([ids[..., :keep], suffix], dim=-1)
 
 
 def _left_pad(tensor: torch.Tensor, length: int) -> torch.Tensor:
