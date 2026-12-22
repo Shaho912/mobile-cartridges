@@ -9,6 +9,7 @@
 #SBATCH --output=outputs/size_sweep/slurm/%x_%j.out
 set -eo pipefail
 cd "$SLURM_SUBMIT_DIR"
+export PATH=$HOME/miniconda3/bin:$PATH
 source slurm/sweep_env.sh
 set -u
 
@@ -38,4 +39,6 @@ done
 curl -sf -H "Authorization: Bearer $API_KEY" "http://127.0.0.1:$PORT/v1/models" >/dev/null \
     || { echo "vLLM server not ready after 20 minutes" >&2; exit 1; }
 
-python scripts/sweep_bootstrap.py --config "$CONFIG" --base-url "http://127.0.0.1:$PORT/v1"
+# BOOTSTRAP_ARGS: extra flags, e.g. "--patients 7 8 9".
+python scripts/sweep_bootstrap.py --config "$CONFIG" --base-url "http://127.0.0.1:$PORT/v1" \
+    ${BOOTSTRAP_ARGS:-}

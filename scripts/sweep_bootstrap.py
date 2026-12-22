@@ -34,9 +34,13 @@ def main() -> int:
     parser.add_argument("--eval-only", action="store_true", help="Write eval sets; skip vLLM.")
     parser.add_argument("--force", action="store_true", help="Regenerate existing bootstrap files.")
     parser.add_argument("--base-url", help="vLLM server URL; overrides bootstrap.base_url.")
+    parser.add_argument("--patients", type=int, nargs="+", default=None,
+                        help="Override the config's patient list.")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    if args.patients:
+        cfg["patients"] = args.patients
     bench = load_benchmark(cfg["benchmark_json"])
     eval_dir = cfg["output_root"] / "eval_sets"
     eval_dir.mkdir(parents=True, exist_ok=True)
