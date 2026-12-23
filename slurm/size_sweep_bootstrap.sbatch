@@ -11,6 +11,8 @@ set -eo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PATH=$HOME/miniconda3/bin:$PATH
 source slurm/sweep_env.sh
+# FlashInfer JIT kernels link libcudart.so.12, and the cuda module does not put it on the path.
+export LD_LIBRARY_PATH=${CUDA_HOME}/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 set -u
 
 CONFIG=${SWEEP_CONFIG:-configs/size_sweep.yaml}
