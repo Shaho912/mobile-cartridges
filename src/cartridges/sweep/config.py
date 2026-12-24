@@ -34,6 +34,12 @@ def bootstrap_path(cfg: dict, patient: int) -> Path:
     return (root / tag if tag else root) / f"lh_p{patient:02d}.json"
 
 
+def summary_path(cfg: dict, summarizer: str, model_id: str, patient: int, slots: int) -> Path:
+    """Record summary written by ``summarizer`` to fit a ``slots``-token cartridge of ``model_id``."""
+    return (cfg["output_root"] / "summaries" / model_slug(summarizer) / model_slug(model_id)
+            / f"lh_p{patient:02d}_s{slots}.json")
+
+
 def supervision_path(cfg: dict, model_id: str, quant: str, patient: int) -> Path:
     group = f"_g{cfg['quant_group_size']}" if quant != "bf16" else ""
     tag = bootstrap_tag(cfg)

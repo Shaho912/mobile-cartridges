@@ -52,6 +52,7 @@ from cartridges.sweep.config import (  # noqa: E402
     bootstrap_tag,
     load_config,
     run_dir,
+    summary_path,
     supervision_path,
 )
 from cartridges.sweep.kv_quant import kv_bytes_per_slot, with_kv_precision  # noqa: E402
@@ -189,6 +190,9 @@ def _train_config(cfg: dict) -> dict:
         train.pop("anchor_weight", None)
     if train.get("prefix_suffix", "none") == "none":  # likewise
         train.pop("prefix_suffix", None)
+    if train.get("prefix_source", "record") == "record":  # likewise
+        train.pop("prefix_source", None)
+        train.pop("summarizer", None)
     if train.get("init", "prefix") == "prefix":  # likewise
         train.pop("init", None)
         train.pop("kvzip_prefix_tokens", None)
@@ -241,6 +245,12 @@ def main() -> int:
                         help="Override train.prefix_suffix for untrained prefix cartridges: end "
                              "the cut-off record with a note that the rest is omitted, inside the "
                              "same slot count (none = the plain cut).")
+    parser.add_argument("--prefix-source", choices=["record", "summary"], default=None,
+                        help="Override train.prefix_source for untrained prefix cartridges: record "
+                             "= the record itself (cut at --slots); summary = a summary sized to "
+                             "--slots by scripts/sweep_summarize.py (fewer slots if it is shorter).")
+    parser.add_argument("--summarizer", default="Qwen/Qwen3-8B",
+                        help="Model that wrote the summary for --prefix-source summary.")
     parser.add_argument("--eval-bootstrap", type=int, default=0, metavar="N",
                         help="Also score short answers on the held-out validation questions plus "
                              "N training bootstrap questions (cartridge: bf16 KV only).")
@@ -274,6 +284,14 @@ def main() -> int:
         cfg["train"]["kvzip_prefix_tokens"] = args.kvzip_prefix_tokens
     if args.prefix_suffix:
         cfg["train"]["prefix_suffix"] = args.prefix_suffix
+    if args.prefix_source:
+        cfg["train"]["prefix_source"] = args.prefix_source
+    if cfg["train"].get("prefix_source", "record") == "summary":
+        if cfg["train"]["steps"] != 0 or cfg["train"].get("init", "prefix") != "prefix" \
+                or cfg["train"].get("prefix_suffix", "none") != "none":
+            parser.error("--prefix-source summary is only supported for untrained prefix "
+                         "cartridges without --prefix-suffix")
+        cfg["train"]["summarizer"] = args.summarizer
     if cfg["train"].get("init", "prefix") == "kvzip" and cfg["train"]["steps"] != 0:
         parser.error("--init kvzip is only supported for untrained cartridges (--train-steps 0)")
     if cfg["train"].get("prefix_suffix", "none") != "none" and (
@@ -304,6 +322,16 @@ def main() -> int:
     text = patient_text(record)
     items = eval_items(record, args.patient, cfg["questions_per_patient"])
     system_prompt = context_system_prompt(text)
+    # Text the untrained prefix cartridge is built from: the record itself, or its summary.
+    init_prompt, summary = system_prompt, None
+    from_summary = args.mode == "cartridge" \
+        and cfg["train"].get("prefix_source", "record") == "summary"
+    if from_summary:
+        sfile = summary_path(cfg, args.summarizer, args.model, args.patient, args.slots)
+        if not sfile.exists():
+            raise SystemExit(f"Missing {sfile}. Run scripts/sweep_summarize.py first.")
+        summary = json.loads(sfile.read_text(encoding="utf-8"))
+        init_prompt = context_system_prompt(summary["summary"])
     info = attention_info(args.model)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     adapter = PromptAdapter(tokenizer, args.model)
@@ -366,8 +394,16 @@ def main() -> int:
             if need > min(limit, limit_teacher):
                 return _fail_fit(result_path, base, "teacher prompt (full record + bootstrap question)",
                                  need, min(limit, limit_teacher))
-        doc_tokens = adapter.num_text_tokens(adapter.init_text(system_prompt))
+        doc_tokens = adapter.num_text_tokens(adapter.init_text(init_prompt))
         base["doc_tokens"] = doc_tokens
+        if from_summary:
+            # The cartridge is the whole summary prompt; a short summary uses fewer slots.
+            base["slots_target"] = args.slots
+            base["summary"] = {k: summary[k] for k in
+                               ("summarizer", "cart_tokens", "summary_tokens", "cut", "record_tokens")}
+            if doc_tokens > args.slots:
+                raise SystemExit(f"Summary prompt is {doc_tokens} tokens, over {args.slots} slots.")
+            args.slots = base["slots"] = doc_tokens
         if args.slots > doc_tokens:
             return _fail_fit(result_path, base,
                              f"{args.slots} slots exceed the {doc_tokens}-token record used for "
@@ -452,12 +488,13 @@ def main() -> int:
         else:
             suffix = PREFIX_SUFFIXES[cfg["train"].get("prefix_suffix", "none")]
             cart = initialize_from_prefix_text(
-                model=model, tokenizer=tokenizer, text=adapter.init_text(system_prompt),
+                model=model, tokenizer=tokenizer, text=adapter.init_text(init_prompt),
                 num_tokens=args.slots, num_frozen_tokens=cfg["train"]["num_frozen_tokens"],
                 suffix_text=suffix,
             ).to(args.device)
         base["train"] = {"steps": 0, "untrained": True, "init": init,
                          "prefix_suffix": cfg["train"].get("prefix_suffix", "none"),
+                         "prefix_source": cfg["train"].get("prefix_source", "record"),
                          "init_seconds": time.perf_counter() - t_init}
         base["train_config"] = _train_config(cfg)
 
