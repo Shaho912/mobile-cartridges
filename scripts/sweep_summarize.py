@@ -62,11 +62,24 @@ def summarize(client, model, record, words, max_tokens):
 
 
 def cut_to_fit(text, fits):
-    """Longest prefix of ``text`` ending at a line break that still fits."""
+    """Longest prefix of ``text`` that fits, ending at a line break, or else at a word.
+
+    Line breaks first, so the sheet ends on a whole line; if that keeps under 80% of what a
+    word cut keeps (e.g. one long paragraph), cut at the last word that fits instead."""
     lines = text.splitlines()
     while lines and not fits("\n".join(lines)):
         lines.pop()
-    return "\n".join(lines)
+    by_line = "\n".join(lines)
+    words = text.split(" ")
+    lo, hi = 0, len(words)  # largest k with words[:k] fitting
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(" ".join(words[:mid])):
+            lo = mid
+        else:
+            hi = mid - 1
+    by_word = " ".join(words[:lo])
+    return by_line if len(by_line) >= 0.8 * len(by_word) else by_word
 
 
 def main() -> int:
@@ -105,20 +118,22 @@ def main() -> int:
             room = slots - overhead
             fits = lambda s, slots=slots: cart_tokens(s) <= slots  # noqa: E731
             words = max(20, int(room * WORDS_PER_TOKEN))
-            best, attempts, t0 = "", [], time.perf_counter()
+            best, over, attempts, t0 = "", None, [], time.perf_counter()
             for _ in range(args.attempts):
                 text = summarize(client, args.summarizer, record, words, int(room * 2) + 64)
                 n = cart_tokens(text)
                 attempts.append({"words_asked": words, "words": len(text.split()), "cart_tokens": n})
-                if n <= slots and cart_tokens(text) > cart_tokens(best):
+                if n <= slots and n > cart_tokens(best):
                     best = text
+                if n > slots and (over is None or n < cart_tokens(over)):
+                    over = text
                 if n <= slots and n - overhead >= MIN_FILL * room:
                     break
                 # Rescale the word request toward the room, aiming a little under it.
                 words = max(20, int(words * 0.95 * room / max(1, n - overhead)))
             cut = False
-            if not best:  # every attempt ran over: cut the last one at a line break
-                best, cut = cut_to_fit(text, fits), True
+            if not best:  # every attempt ran over: trim the shortest one to fit
+                best, cut = cut_to_fit(over, fits), True
             n = cart_tokens(best)
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps({
