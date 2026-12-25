@@ -306,3 +306,37 @@ def test_prefix_token_ids_suffix_fills_same_slots():
     assert prefix_token_ids(tok, "abc", 10, suffix_text="[..]").tolist() == [[97, 98, 99]]
     with pytest.raises(ValueError, match="no record tokens"):
         prefix_token_ids(tok, text, 4, suffix_text="[..]")
+
+
+def _ntok(text: str) -> int:
+    return len(text.split())
+
+
+def test_split_passages_roundtrip_and_size():
+    from cartridges.sweep.retrieval import split_passages
+    lines = [f"line {i} " + "word " * (i % 7) for i in range(60)]
+    text = "\n".join(lines)
+    passages = split_passages(text, _ntok, target=20)
+    assert "\n".join(passages) == text
+    assert all(_ntok(p) <= 20 + 8 for p in passages)
+    long = "a " * 50
+    parts = split_passages(long.strip(), _ntok, target=10)
+    assert len(parts) == 5 and all(_ntok(p) == 10 for p in parts)
+
+
+def test_bm25_ranks_matching_passage_first():
+    from cartridges.sweep.retrieval import BM25
+    passages = ["the patient had a fever", "rituximab 375 mg was given in 2014",
+                "the patient was discharged home"]
+    scores = BM25(passages).scores("Which dose of rituximab was given?")
+    assert max(range(3), key=scores.__getitem__) == 1
+    assert scores[0] == 0 and 0 < scores[2] < scores[1]  # "was" also matches
+
+
+def test_select_fits_in_record_order():
+    from cartridges.sweep.retrieval import join, select
+    passages = ["a " * 5, "b " * 30, "c " * 5, "d " * 5]
+    scores = [1.0, 3.0, 2.0, 0.0]
+    idx = select(passages, scores, lambda t: _ntok(t) <= 12)
+    assert idx == [0, 2]  # b too long; d has no match
+    assert _ntok(join(passages, idx)) <= 12

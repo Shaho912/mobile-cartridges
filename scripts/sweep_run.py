@@ -6,7 +6,9 @@ Modes:
   full_context  whole patient record in the prompt (ceiling for this model + quantization)
   cartridge     teacher = the same fake-quantized model with the full record in context;
                 cartridge trained against that same quantized base, then evaluated at each
-                KV storage precision in --kv-eval
+                KV storage precision in --kv-eval. With --train-steps 0 the cartridge is the
+                untrained KV of the record start, of a summary (--prefix-source summary), or of
+                BM25-retrieved passages, one cartridge per question (--prefix-source retrieval)
 
 Before any weights load, every prompt is tokenized with this model's tokenizer and the run
 fails loudly (exit 2, status "does_not_fit" in result.json) if anything exceeds the context
@@ -57,6 +59,7 @@ from cartridges.sweep.config import (  # noqa: E402
 )
 from cartridges.sweep.kv_quant import kv_bytes_per_slot, with_kv_precision  # noqa: E402
 from cartridges.sweep.longhealth import (  # noqa: E402
+    ANSWER_INSTRUCTION,
     EVAL_VERSION,
     eval_items,
     load_benchmark,
@@ -73,6 +76,7 @@ from cartridges.sweep.models import (  # noqa: E402
     greedy_generate,
     load_model,
 )
+from cartridges.sweep.retrieval import BM25, join, select, split_passages  # noqa: E402
 from cartridges.train.cartridge import select_holdout, train_cartridge  # noqa: E402
 
 
@@ -193,6 +197,8 @@ def _train_config(cfg: dict) -> dict:
     if train.get("prefix_source", "record") == "record":  # likewise
         train.pop("prefix_source", None)
         train.pop("summarizer", None)
+    if train.get("prefix_source") != "retrieval":
+        train.pop("passage_tokens", None)
     if train.get("init", "prefix") == "prefix":  # likewise
         train.pop("init", None)
         train.pop("kvzip_prefix_tokens", None)
@@ -245,10 +251,14 @@ def main() -> int:
                         help="Override train.prefix_suffix for untrained prefix cartridges: end "
                              "the cut-off record with a note that the rest is omitted, inside the "
                              "same slot count (none = the plain cut).")
-    parser.add_argument("--prefix-source", choices=["record", "summary"], default=None,
+    parser.add_argument("--prefix-source", choices=["record", "summary", "retrieval"], default=None,
                         help="Override train.prefix_source for untrained prefix cartridges: record "
                              "= the record itself (cut at --slots); summary = a summary sized to "
-                             "--slots by scripts/sweep_summarize.py (fewer slots if it is shorter).")
+                             "--slots by scripts/sweep_summarize.py (fewer slots if it is shorter); "
+                             "retrieval = per question, the BM25-best record passages that fit "
+                             "in --slots, in record order.")
+    parser.add_argument("--passage-tokens", type=int, default=128,
+                        help="Passage size for --prefix-source retrieval.")
     parser.add_argument("--summarizer", default="Qwen/Qwen3-8B",
                         help="Model that wrote the summary for --prefix-source summary.")
     parser.add_argument("--eval-bootstrap", type=int, default=0, metavar="N",
@@ -286,12 +296,16 @@ def main() -> int:
         cfg["train"]["prefix_suffix"] = args.prefix_suffix
     if args.prefix_source:
         cfg["train"]["prefix_source"] = args.prefix_source
-    if cfg["train"].get("prefix_source", "record") == "summary":
+    source = cfg["train"].get("prefix_source", "record")
+    if source != "record":
         if cfg["train"]["steps"] != 0 or cfg["train"].get("init", "prefix") != "prefix" \
                 or cfg["train"].get("prefix_suffix", "none") != "none":
-            parser.error("--prefix-source summary is only supported for untrained prefix "
+            parser.error(f"--prefix-source {source} is only supported for untrained prefix "
                          "cartridges without --prefix-suffix")
-        cfg["train"]["summarizer"] = args.summarizer
+        if source == "summary":
+            cfg["train"]["summarizer"] = args.summarizer
+        else:
+            cfg["train"]["passage_tokens"] = args.passage_tokens
     if cfg["train"].get("init", "prefix") == "kvzip" and cfg["train"]["steps"] != 0:
         parser.error("--init kvzip is only supported for untrained cartridges (--train-steps 0)")
     if cfg["train"].get("prefix_suffix", "none") != "none" and (
@@ -326,6 +340,8 @@ def main() -> int:
     init_prompt, summary = system_prompt, None
     from_summary = args.mode == "cartridge" \
         and cfg["train"].get("prefix_source", "record") == "summary"
+    from_retrieval = args.mode == "cartridge" \
+        and cfg["train"].get("prefix_source", "record") == "retrieval"
     if from_summary:
         sfile = summary_path(cfg, args.summarizer, args.model, args.patient, args.slots)
         if not sfile.exists():
@@ -404,6 +420,32 @@ def main() -> int:
             if doc_tokens > args.slots:
                 raise SystemExit(f"Summary prompt is {doc_tokens} tokens, over {args.slots} slots.")
             args.slots = base["slots"] = doc_tokens
+        retrieved = None
+        if from_retrieval:
+            # One cartridge per question, at most --slots long. Memory is charged at --slots.
+            def cart_tokens(t: str) -> int:
+                return adapter.num_text_tokens(adapter.init_text(context_system_prompt(t)))
+            passages = split_passages(text, adapter.num_text_tokens, args.passage_tokens)
+            bm25 = BM25(passages)
+            retrieved = {}
+            for it in items:
+                query = it["prompt"].removesuffix(ANSWER_INSTRUCTION)
+                idx = select(passages, bm25.scores(query), lambda t: cart_tokens(t) <= args.slots)
+                if not idx:
+                    raise SystemExit(f"{it['id']}: no passage fits in {args.slots} slots.")
+                body = join(passages, idx)
+                retrieved[it["id"]] = {"passages": idx, "tokens": cart_tokens(body),
+                                       "answer_in_context": it["correct_text"] in body.lower(),
+                                       "prompt": context_system_prompt(body)}
+            used = [r["tokens"] for r in retrieved.values()]
+            base["retrieval"] = {"num_passages": len(passages),
+                                 "passage_tokens": args.passage_tokens,
+                                 "slots_mean": sum(used) / len(used), "slots_min": min(used),
+                                 "answer_in_context": sum(r["answer_in_context"]
+                                                          for r in retrieved.values())}
+            print(f"[retrieval] {len(passages)} passages; cartridges {min(used)}-{max(used)} "
+                  f"slots (mean {base['retrieval']['slots_mean']:.0f}); answer text in context "
+                  f"for {base['retrieval']['answer_in_context']}/{len(items)} questions")
         if args.slots > doc_tokens:
             return _fail_fit(result_path, base,
                              f"{args.slots} slots exceed the {doc_tokens}-token record used for "
@@ -485,6 +527,12 @@ def main() -> int:
                 prefix_tokens=cfg["train"].get("kvzip_prefix_tokens", 256),
             ).to(args.device)
             model.set_attn_implementation("sdpa")
+        elif from_retrieval:
+            carts = {i: initialize_from_prefix_text(
+                         model=model, tokenizer=tokenizer, text=adapter.init_text(r["prompt"]),
+                         num_tokens=r["tokens"], num_frozen_tokens=cfg["train"]["num_frozen_tokens"],
+                     ).to(args.device) for i, r in retrieved.items()}
+            cart = max(carts.values(), key=lambda c: c.num_tokens)
         else:
             suffix = PREFIX_SUFFIXES[cfg["train"].get("prefix_suffix", "none")]
             cart = initialize_from_prefix_text(
@@ -556,7 +604,11 @@ def main() -> int:
         cart = TrainableKVCartridge.load(base["train"]["cartridge_path"], device=args.device)
 
     if args.mode == "cartridge":
-        if cart.num_tokens != args.slots:
+        if from_retrieval:
+            bad = [i for i, c in carts.items() if c.num_tokens != retrieved[i]["tokens"]]
+            if bad:
+                raise RuntimeError(f"Retrieval cartridges with the wrong slot count: {bad}")
+        elif cart.num_tokens != args.slots:
             raise RuntimeError(f"Cartridge holds {cart.num_tokens} slots, {args.slots} requested.")
         base["cache_visibility"] = cache_visibility(model, cart)
         vis = base["cache_visibility"]
@@ -565,12 +617,23 @@ def main() -> int:
                   f"layers keep all {cart.num_tokens} slots (min kept: {vis['min_stored_slots']}).")
 
         for kv in args.kv_eval:
-            stored = with_kv_precision(cart, kv)
             print(f"\n── eval: {args.slots} slots, KV {kv} ──")
-            records = _eval(model, adapter, items,
-                            lambda it, c=stored: (adapter.query_ids(None, it["prompt"]),
-                                                  c.as_cache(model.config)),
-                            args.device, max_new)
+            if from_retrieval:
+                per_q = {i: with_kv_precision(c, kv) for i, c in carts.items()}
+                records = _eval(model, adapter, items,
+                                lambda it, s=per_q: (adapter.query_ids(None, it["prompt"]),
+                                                     s[it["id"]].as_cache(model.config)),
+                                args.device, max_new)
+                for r in records:
+                    q = retrieved[r["id"]]
+                    r.update(slots=q["tokens"], passages=q["passages"],
+                             answer_in_context=q["answer_in_context"])
+            else:
+                stored = with_kv_precision(cart, kv)
+                records = _eval(model, adapter, items,
+                                lambda it, c=stored: (adapter.query_ids(None, it["prompt"]),
+                                                      c.as_cache(model.config)),
+                                args.device, max_new)
             kv_bytes = args.slots * kv_bytes_per_slot(*shape, kv)
             rows.append(_row(base, kv, records, weight_bytes, kv_bytes, budget_mb))
         if boot_set:
