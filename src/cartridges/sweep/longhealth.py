@@ -54,6 +54,7 @@ def eval_items(record: dict, patient: int, limit: int | None = None) -> list[dic
         items.append(
             {
                 "id": f"lh_p{patient:02d}_q{idx:02d}",
+                "question": q["question"].strip(),
                 "prompt": f"{q['question']}\n{opts}\n\n{ANSWER_INSTRUCTION}",
                 "options": {k: v.lower() for k, v in options.items()},
                 "correct_text": correct.lower(),

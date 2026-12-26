@@ -199,6 +199,8 @@ def _train_config(cfg: dict) -> dict:
         train.pop("summarizer", None)
     if train.get("prefix_source") != "retrieval":
         train.pop("passage_tokens", None)
+    if train.get("retrieval_query", "options") == "options":  # the default; older results match
+        train.pop("retrieval_query", None)
     if train.get("init", "prefix") == "prefix":  # likewise
         train.pop("init", None)
         train.pop("kvzip_prefix_tokens", None)
@@ -259,6 +261,9 @@ def main() -> int:
                              "in --slots, in record order.")
     parser.add_argument("--passage-tokens", type=int, default=128,
                         help="Passage size for --prefix-source retrieval.")
+    parser.add_argument("--retrieval-query", choices=["options", "question"], default="options",
+                        help="BM25 query for --prefix-source retrieval: options = the question "
+                             "plus its five options; question = the question alone.")
     parser.add_argument("--summarizer", default="Qwen/Qwen3-8B",
                         help="Model that wrote the summary for --prefix-source summary.")
     parser.add_argument("--eval-bootstrap", type=int, default=0, metavar="N",
@@ -306,6 +311,7 @@ def main() -> int:
             cfg["train"]["summarizer"] = args.summarizer
         else:
             cfg["train"]["passage_tokens"] = args.passage_tokens
+            cfg["train"]["retrieval_query"] = args.retrieval_query
     if cfg["train"].get("init", "prefix") == "kvzip" and cfg["train"]["steps"] != 0:
         parser.error("--init kvzip is only supported for untrained cartridges (--train-steps 0)")
     if cfg["train"].get("prefix_suffix", "none") != "none" and (
@@ -429,7 +435,8 @@ def main() -> int:
             bm25 = BM25(passages)
             retrieved = {}
             for it in items:
-                query = it["prompt"].removesuffix(ANSWER_INSTRUCTION)
+                query = it["question"] if args.retrieval_query == "question" \
+                    else it["prompt"].removesuffix(ANSWER_INSTRUCTION)
                 idx = select(passages, bm25.scores(query), lambda t: cart_tokens(t) <= args.slots)
                 if not idx:
                     raise SystemExit(f"{it['id']}: no passage fits in {args.slots} slots.")
@@ -440,6 +447,7 @@ def main() -> int:
             used = [r["tokens"] for r in retrieved.values()]
             base["retrieval"] = {"num_passages": len(passages),
                                  "passage_tokens": args.passage_tokens,
+                                 "query": args.retrieval_query,
                                  "slots_mean": sum(used) / len(used), "slots_min": min(used),
                                  "answer_in_context": sum(r["answer_in_context"]
                                                           for r in retrieved.values())}

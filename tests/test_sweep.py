@@ -340,3 +340,11 @@ def test_select_fits_in_record_order():
     idx = select(passages, scores, lambda t: _ntok(t) <= 12)
     assert idx == [0, 2]  # b too long; d has no match
     assert _ntok(join(passages, idx)) <= 12
+
+
+def test_eval_items_keep_question_text():
+    record = {"questions": [{"question": " What dose? ", "answer_a": "1 mg", "answer_b": "2 mg",
+                             "correct": "2 mg"}]}
+    item = eval_items(record, 1)[0]
+    assert item["question"] == "What dose?"
+    assert item["prompt"].startswith(" What dose? \nA) 1 mg")  # prompt unchanged
