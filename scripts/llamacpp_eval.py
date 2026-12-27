@@ -23,6 +23,7 @@ import argparse
 import json
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -116,7 +117,15 @@ def main() -> int:
                                           add_special_tokens=False)
                         ids = cart + query
                     t0 = time.perf_counter()
-                    r = complete(args.server, ids, args.max_new_tokens, not args.no_cache)
+                    error = None
+                    try:
+                        r = complete(args.server, ids, args.max_new_tokens, not args.no_cache)
+                    except urllib.error.HTTPError as e:
+                        # A prompt longer than the server context is a miss, never truncated.
+                        msg = e.read().decode(errors="replace")
+                        if e.code != 400 or "context" not in msg:
+                            raise
+                        r, error = {"content": ""}, "exceeds_context"
                     answer = clean_answer(r["content"])
                     hits = score(answer, it)
                     tm = r.get("timings", {})
@@ -126,11 +135,11 @@ def main() -> int:
                            "prompt_n": tm.get("prompt_n"), "prompt_ms": tm.get("prompt_ms"),
                            "predicted_n": tm.get("predicted_n"),
                            "predicted_ms": tm.get("predicted_ms"),
-                           "wall_s": time.perf_counter() - t0}
+                           "wall_s": time.perf_counter() - t0, "error": error}
                     f.write(json.dumps(row) + "\n")
                     f.flush()
                     print(f"{args.label} {cond:9} {it['id']} {'+' if row['choice_hit'] else '-'} "
-                          f"prefill {row['prompt_n']} tok {row['prompt_ms'] or 0:.0f} ms, "
+                          f"{error or ''} prefill {row['prompt_n']} tok {row['prompt_ms'] or 0:.0f} ms, "
                           f"decode {row['predicted_n']} tok {row['predicted_ms'] or 0:.0f} ms",
                           flush=True)
     return 0
