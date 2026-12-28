@@ -50,4 +50,4 @@ Lean settings, full 19-patient run (peak working set / private bytes):
 | IQ4_XS | 503 | 551 |
 | IQ4_NL | 511 | 564 |
 
-No configuration got the whole process under 500 MiB. The best was IQ4_XS lean at 503 MiB. Weights plus KV alone fit the budget; the rest is the llama.cpp runtime and compute buffers.
+These tables are in MiB (2^20 bytes). The sweep budget uses 1 MB = 10^6 bytes (`src/cartridges/sweep/budget.py`), so 500 MB = 477 MiB. No configuration got the whole process under budget. The best was IQ4_XS lean at 503 MiB = 527 MB, about 27 MB over. Weights plus KV alone fit the budget; the rest is the llama.cpp runtime and compute buffers.
