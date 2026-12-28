@@ -26,6 +26,8 @@ The base server settings were `-fa on -ctk q8_0 -ctv q8_0 -np 1`.
 | lean_Q4_K_M | Q4_K_M | lean | | | 0.524 |
 | lean_IQ4_XS | IQ4_XS (368 MB) | lean | | | 0.532 |
 | lean_IQ4_NL | IQ4_NL (382 MB) | lean | | | 0.521 |
+| lean_Q3_K_M | Q3_K_M (347 MB) | lean | | | 0.524 |
+| lean_Q3_K_S | Q3_K_S (323 MB) | lean | | | 0.492 |
 
 For comparison, HF fake quant at int8 KV scored 0.23 closed, 0.37 prefix, 0.50 retrieval and 0.50 full record.
 
@@ -44,10 +46,14 @@ Measurements for patient 11 retrieval at ctx 1536 with `-cram 0`:
 
 Lean settings, full 19-patient run (peak working set / private bytes):
 
-| Model | Peak WS | Private |
-|---|---|---|
-| Q4_K_M | 529 | 579 |
-| IQ4_XS | 503 | 551 |
-| IQ4_NL | 511 | 564 |
+| Model | Peak WS (MiB) | Private (MiB) | Peak WS (MB) |
+|---|---|---|---|
+| Q4_K_M | 529 | 579 | 555 |
+| IQ4_NL | 511 | 564 | 536 |
+| IQ4_XS | 503 | 551 | 527 |
+| Q3_K_M | 482 | 532 | 505 |
+| Q3_K_S | 460 | 509 | 482 |
 
-These tables are in MiB (2^20 bytes). The sweep budget uses 1 MB = 10^6 bytes (`src/cartridges/sweep/budget.py`), so 500 MB = 477 MiB. No configuration got the whole process under budget. The best was IQ4_XS lean at 503 MiB = 527 MB, about 27 MB over. Weights plus KV alone fit the budget; the rest is the llama.cpp runtime and compute buffers.
+The sweep budget uses 1 MB = 10^6 bytes (`src/cartridges/sweep/budget.py`), so 500 MB = 477 MiB. Only Q3_K_S fits the whole process under budget: 482 MB peak at 0.492 accuracy, tied with HF retrieval (p = 0.92) and HF full record (p = 0.86), and not significantly below the 4-bit lean runs (vs IQ4_XS p = 0.15, vs Q4_K_M p = 0.24). Q3_K_M scores 0.524 but peaks at 505 MB. Weights plus KV alone fit the budget in every case; the rest is the llama.cpp runtime and compute buffers.
+
+The Q3_K_M run was interrupted after 66 questions and resumed with a fresh server; its peak is from the resumed process.
