@@ -76,7 +76,8 @@ from cartridges.sweep.models import (  # noqa: E402
     greedy_generate,
     load_model,
 )
-from cartridges.sweep.retrieval import BM25, join, select, split_passages  # noqa: E402
+from cartridges.sweep.retrieval import (  # noqa: E402
+    BM25, join, query_logprob, rank_scores, select, split_passages, top_candidates)
 from cartridges.train.cartridge import select_holdout, train_cartridge  # noqa: E402
 
 
@@ -201,6 +202,9 @@ def _train_config(cfg: dict) -> dict:
         train.pop("passage_tokens", None)
     if train.get("retrieval_query", "options") == "options":  # the default; older results match
         train.pop("retrieval_query", None)
+    if train.get("retrieval_rerank", "none") == "none":  # likewise
+        train.pop("retrieval_rerank", None)
+        train.pop("rerank_candidates", None)
     if train.get("init", "prefix") == "prefix":  # likewise
         train.pop("init", None)
         train.pop("kvzip_prefix_tokens", None)
@@ -264,6 +268,12 @@ def main() -> int:
     parser.add_argument("--retrieval-query", choices=["options", "question"], default="options",
                         help="BM25 query for --prefix-source retrieval: options = the question "
                              "plus its five options; question = the question alone.")
+    parser.add_argument("--retrieval-rerank", choices=["none", "model"], default="none",
+                        help="Reorder BM25's top --rerank-candidates passages before packing: "
+                             "model = by the log-probability the (quantized) model gives the "
+                             "query after each passage.")
+    parser.add_argument("--rerank-candidates", type=int, default=20,
+                        help="How many BM25-best passages --retrieval-rerank model rescores.")
     parser.add_argument("--summarizer", default="Qwen/Qwen3-8B",
                         help="Model that wrote the summary for --prefix-source summary.")
     parser.add_argument("--eval-bootstrap", type=int, default=0, metavar="N",
@@ -312,6 +322,10 @@ def main() -> int:
         else:
             cfg["train"]["passage_tokens"] = args.passage_tokens
             cfg["train"]["retrieval_query"] = args.retrieval_query
+            cfg["train"]["retrieval_rerank"] = args.retrieval_rerank
+            cfg["train"]["rerank_candidates"] = args.rerank_candidates
+    if args.retrieval_rerank != "none" and source != "retrieval":
+        parser.error("--retrieval-rerank needs --prefix-source retrieval")
     if cfg["train"].get("init", "prefix") == "kvzip" and cfg["train"]["steps"] != 0:
         parser.error("--init kvzip is only supported for untrained cartridges (--train-steps 0)")
     if cfg["train"].get("prefix_suffix", "none") != "none" and (
@@ -384,6 +398,7 @@ def main() -> int:
             return _fail_fit(result_path, base, "full record + longest eval question", need, limit)
 
     answer_records = None
+    retrieved = None  # per-question retrieval cartridges (--prefix-source retrieval only)
     if args.mode == "cartridge":
         if cfg["train"]["steps"] > 0:  # bootstrap + teacher fit only matter when training
             boot_file = bootstrap_path(cfg, args.patient)
@@ -433,27 +448,39 @@ def main() -> int:
                 return adapter.num_text_tokens(adapter.init_text(context_system_prompt(t)))
             passages = split_passages(text, adapter.num_text_tokens, args.passage_tokens)
             bm25 = BM25(passages)
-            retrieved = {}
-            for it in items:
-                query = it["question"] if args.retrieval_query == "question" \
-                    else it["prompt"].removesuffix(ANSWER_INSTRUCTION)
-                idx = select(passages, bm25.scores(query), lambda t: cart_tokens(t) <= args.slots)
-                if not idx:
-                    raise SystemExit(f"{it['id']}: no passage fits in {args.slots} slots.")
-                body = join(passages, idx)
-                retrieved[it["id"]] = {"passages": idx, "tokens": cart_tokens(body),
-                                       "answer_in_context": it["correct_text"] in body.lower(),
-                                       "prompt": context_system_prompt(body)}
-            used = [r["tokens"] for r in retrieved.values()]
-            base["retrieval"] = {"num_passages": len(passages),
-                                 "passage_tokens": args.passage_tokens,
-                                 "query": args.retrieval_query,
-                                 "slots_mean": sum(used) / len(used), "slots_min": min(used),
-                                 "answer_in_context": sum(r["answer_in_context"]
-                                                          for r in retrieved.values())}
-            print(f"[retrieval] {len(passages)} passages; cartridges {min(used)}-{max(used)} "
-                  f"slots (mean {base['retrieval']['slots_mean']:.0f}); answer text in context "
-                  f"for {base['retrieval']['answer_in_context']}/{len(items)} questions")
+            queries = {it["id"]: it["question"] if args.retrieval_query == "question"
+                       else it["prompt"].removesuffix(ANSWER_INSTRUCTION) for it in items}
+            bm25_scores = {i: bm25.scores(q) for i, q in queries.items()}
+
+            def build_retrieved(scores_of: dict) -> dict:
+                out = {}
+                for it in items:
+                    idx = select(passages, scores_of[it["id"]],
+                                 lambda t: cart_tokens(t) <= args.slots)
+                    if not idx:
+                        raise SystemExit(f"{it['id']}: no passage fits in {args.slots} slots.")
+                    body = join(passages, idx)
+                    out[it["id"]] = {"passages": idx, "tokens": cart_tokens(body),
+                                     "answer_in_context": it["correct_text"] in body.lower(),
+                                     "prompt": context_system_prompt(body)}
+                return out
+
+            def record_retrieval(found: dict) -> None:
+                used = [r["tokens"] for r in found.values()]
+                base["retrieval"] = {"num_passages": len(passages),
+                                     "passage_tokens": args.passage_tokens,
+                                     "query": args.retrieval_query,
+                                     "rerank": args.retrieval_rerank,
+                                     "slots_mean": sum(used) / len(used), "slots_min": min(used),
+                                     "answer_in_context": sum(r["answer_in_context"]
+                                                              for r in found.values())}
+                print(f"[retrieval {args.retrieval_rerank}] {len(passages)} passages; cartridges "
+                      f"{min(used)}-{max(used)} slots (mean {base['retrieval']['slots_mean']:.0f});"
+                      f" answer text in context for {base['retrieval']['answer_in_context']}/"
+                      f"{len(items)} questions")
+
+            retrieved = build_retrieved(bm25_scores)
+            record_retrieval(retrieved)
         if args.slots > doc_tokens:
             return _fail_fit(result_path, base,
                              f"{args.slots} slots exceed the {doc_tokens}-token record used for "
@@ -489,6 +516,27 @@ def main() -> int:
     print(f"[{args.model} {args.quant}] analytic weights {weight_bytes / MB:.1f} MB, "
           f"rel. weight error {quant_report['weighted_rel_error']:.4f}")
     shape = (info["num_hidden_layers"], info["num_key_value_heads"], info["head_dim"])
+
+    if retrieved is not None and args.retrieval_rerank == "model":
+        # Rescore BM25's best candidates with the quantized model itself, then pack as before.
+        t_rr = time.perf_counter()
+        model.eval()
+        rr_scores, rr_tokens = {}, []
+        for i, q in queries.items():
+            cands = top_candidates(bm25_scores[i], args.rerank_candidates)
+            lp = {c: query_logprob(model, tokenizer, passages[c], q, args.device) for c in cands}
+            rr_scores[i] = rank_scores(len(passages), sorted(cands, key=lambda c: (-lp[c], c)))
+            rr_tokens.append(sum(adapter.num_text_tokens(passages[c] + "\n\n" + q) for c in cands))
+        bm25_retrieved = retrieved
+        retrieved = build_retrieved(rr_scores)
+        record_retrieval(retrieved)
+        base["retrieval"].update(
+            rerank_candidates=args.rerank_candidates,
+            rerank_seconds=time.perf_counter() - t_rr,
+            rerank_tokens_mean=sum(rr_tokens) / len(rr_tokens),
+            bm25_answer_in_context=sum(r["answer_in_context"] for r in bm25_retrieved.values()),
+            same_passages_as_bm25=sum(retrieved[i]["passages"] == bm25_retrieved[i]["passages"]
+                                      for i in retrieved))
 
     rows = []
     if args.mode == "closed_book":

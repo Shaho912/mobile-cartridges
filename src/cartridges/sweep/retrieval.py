@@ -4,6 +4,9 @@ The retrieval baseline builds one cartridge per question instead of one per pati
 is split into short passages at line breaks, BM25 ranks them against the question and its
 options, and the best ones are kept, in record order, until the context prompt fills the slots.
 BM25 runs on the CPU, so it adds nothing to the per-chip memory budget.
+
+With reranking, BM25's top candidates are reordered by the same (quantized) model: each passage
+is scored by how likely the question is after it. That adds compute but no memory.
 """
 
 import math
@@ -88,3 +91,34 @@ def select(passages: list[str], scores: list[float], fits: Callable[[str], bool]
 
 def join(passages: list[str], idx: list[int]) -> str:
     return "\n\n".join(passages[i] for i in idx)
+
+
+def top_candidates(scores: list[float], k: int) -> list[int]:
+    """Indices of the ``k`` best-scoring passages with a positive score, best first."""
+    order = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
+    return [i for i in order if scores[i] > 0][:k]
+
+
+def rank_scores(n: int, order: list[int]) -> list[float]:
+    """Scores that make ``select`` follow ``order``: n - rank for listed passages, 0 for the rest."""
+    out = [0.0] * n
+    for r, i in enumerate(order):
+        out[i] = float(len(order) - r)
+    return out
+
+
+def query_logprob(model, tokenizer, passage: str, query: str, device) -> float:
+    """Summed log-probability of ``query`` after ``passage``: how well the passage predicts it.
+
+    Plain text, no chat template. The query is the same for every passage of a question, so the
+    sums are comparable across passages without length normalization.
+    """
+    import torch
+
+    p_ids = tokenizer.encode(passage + "\n\n", add_special_tokens=False)
+    q_ids = tokenizer.encode(query, add_special_tokens=False)
+    ids = torch.tensor([p_ids + q_ids], device=device)
+    with torch.no_grad():
+        logits = model(input_ids=ids).logits[0, len(p_ids) - 1:-1].float()
+    logp = torch.log_softmax(logits, dim=-1)
+    return logp.gather(1, ids[0, len(p_ids):, None]).sum().item()

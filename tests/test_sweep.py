@@ -348,3 +348,38 @@ def test_eval_items_keep_question_text():
     item = eval_items(record, 1)[0]
     assert item["question"] == "What dose?"
     assert item["prompt"].startswith(" What dose? \nA) 1 mg")  # prompt unchanged
+
+
+def test_rerank_order_drives_select():
+    from cartridges.sweep.retrieval import rank_scores, select, top_candidates
+    bm25 = [0.0, 3.0, 1.0, 2.0, 0.5]
+    assert top_candidates(bm25, 3) == [1, 3, 2]
+    assert top_candidates(bm25, 10) == [1, 3, 2, 4]  # zero-score passages are never candidates
+    # The model prefers 2, then 3, then 1; room for two passages.
+    scores = rank_scores(5, [2, 3, 1])
+    assert scores == [0.0, 1.0, 3.0, 2.0, 0.0]
+    passages = ["a", "b", "c", "d", "e"]
+    assert select(passages, scores, lambda t: t.count("\n\n") <= 1) == [2, 3]
+
+
+def test_query_logprob_sums_query_tokens_only():
+    from types import SimpleNamespace
+
+    from cartridges.sweep.retrieval import query_logprob
+
+    class Tok:
+        def encode(self, s, add_special_tokens=False):
+            return [ord(c) % 16 for c in s]
+
+    table = torch.randn(16, 16)
+
+    class LM(nn.Module):
+        def forward(self, input_ids):
+            return SimpleNamespace(logits=table[input_ids])
+
+    tok, passage, query = Tok(), "ab", "cd"
+    ids = tok.encode(passage + "\n\n") + tok.encode(query)
+    logp = torch.log_softmax(table, dim=-1)
+    n = len(tok.encode(passage + "\n\n"))
+    want = sum(logp[ids[j - 1], ids[j]].item() for j in range(n, len(ids)))
+    assert query_logprob(LM(), tok, passage, query, "cpu") == pytest.approx(want, abs=1e-5)
